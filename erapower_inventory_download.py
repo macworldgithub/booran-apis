@@ -12,6 +12,7 @@ This avoids eraPower's internal session/state bugs while running much faster.
 """
 
 import sys
+import subprocess
 import time
 import re
 from pathlib import Path
@@ -24,15 +25,15 @@ USERNAME    = "shauns"
 PASSWORD    = "Booran2"
 WORKSTATION = "200"
 
-DOWNLOAD_DIR = Path("erapower_downloads")
+DOWNLOAD_DIR = Path(__file__).resolve().parent / "erapower_downloads"
 DOWNLOAD_DIR.mkdir(exist_ok=True)
 
-# Dealership rooftops (uncomment stores you want to run)
+# Dealership rooftops (all 8 stores)
 ROOFTOPS = [
-    # {"store": "01", "name": "BooranCheltenham",            "label": "01| Booran Cheltenham"},
-    # {"store": "20", "name": "CranbourneHyundai",           "label": "20| Cranbourne Hyundai"},
-    # {"store": "40", "name": "SouthMorangHyundai",          "label": "40| South Morang Hyundai"},
-    # {"store": "50", "name": "DandenongMitsubishi_Hyundai", "label": "50| Dandenong Mitsubishi & Hyundai"},
+    {"store": "01", "name": "BooranCheltenham",            "label": "01| Booran Cheltenham"},
+    {"store": "20", "name": "CranbourneHyundai",           "label": "20| Cranbourne Hyundai"},
+    {"store": "40", "name": "SouthMorangHyundai",          "label": "40| South Morang Hyundai"},
+    {"store": "50", "name": "DandenongMitsubishi_Hyundai", "label": "50| Dandenong Mitsubishi & Hyundai"},
     {"store": "51", "name": "Cranbourne_MG_MITS_KIA",      "label": "51| Cranbourne MG/MITS/KIA"},
     {"store": "52", "name": "DandenongNI_KI",              "label": "52| Dandenong NI & KI"},
     {"store": "70", "name": "SouthMorangKIA",              "label": "70| South Morang KIA"},
@@ -256,8 +257,8 @@ def login(page):
 
 # ── ROOFTOP SWITCHER ──────────────────────────────────────────────────────────
 
-def get_active_entity(page):
-    el, _ = find_in_frames(page, "#EntityMenu", timeout_sec=2.0)
+def get_active_entity(page, timeout_sec=2.0):
+    el, _ = find_in_frames(page, "#EntityMenu", timeout_sec=timeout_sec)
     if el:
         try:
             return el.inner_text().strip()
@@ -266,17 +267,30 @@ def get_active_entity(page):
     return ""
 
 
-def select_rooftop(page, rooftop):
-    store = rooftop["store"]
-    name = rooftop["name"]
-    print(f"\n{'='*62}")
-    print(f"  ROOFTOP  {store} | {name}")
-    print(f"{'='*62}")
+def _matches_store(entity_text, store):
+    return bool(entity_text and re.match(rf"^\s*{re.escape(store)}\b", entity_text))
 
-    current = get_active_entity(page)
-    if current and store in current:
-        print(f"  ✓ Already active: {current}")
-        return
+
+def _wait_for_active_store(page, store, timeout_sec=6.0):
+    deadline = time.time() + timeout_sec
+    current = ""
+    while time.time() < deadline:
+        current = get_active_entity(page, timeout_sec=0.8)
+        if _matches_store(current, store):
+            return current
+        time.sleep(0.25)
+    return current
+
+
+def _try_switch_rooftop_once(page, store):
+    dismiss_in_page_modal(page)
+    url = (page.url or "").lower()
+    current = get_active_entity(page, timeout_sec=3.0)
+    if url.startswith("about:") or not current:
+        return ""
+
+    if _matches_store(current, store):
+        return current
 
     # 1. Try JS API first
     switched = False
@@ -298,58 +312,284 @@ def select_rooftop(page, rooftop):
         except Exception:
             pass
 
-    # 2. UI fallback
-    if not switched:
-        menu, _ = find_in_frames(page, "#EntityMenu, td#EntityMenu, [onclick*='entityMenuClick']", timeout_sec=4)
-        if menu:
-            menu.click()
-            time.sleep(0.4)
-        opt, _ = find_in_frames(page, f"#STORE{store}, div[id='STORE{store}']", timeout_sec=4)
-        if opt:
-            opt.click()
+    if switched:
+        current = _wait_for_active_store(page, store, timeout_sec=6.0)
+        if _matches_store(current, store):
+            return current
 
-    time.sleep(0.8)
-    current = get_active_entity(page)
-    if current:
+    # 2. UI fallback if JS API did not switch entity
+    menu, _ = find_in_frames(page, "#EntityMenu, td#EntityMenu, [onclick*='entityMenuClick']", timeout_sec=4)
+    if menu:
+        try:
+            menu.click(timeout=2000)
+            time.sleep(0.4)
+        except Exception:
+            pass
+    opt, _ = find_in_frames(page, f"#STORE{store}, div[id='STORE{store}']", timeout_sec=4)
+    if opt:
+        try:
+            opt.click(timeout=2000)
+        except Exception:
+            try:
+                opt.evaluate("el => el.click()")
+            except Exception:
+                pass
+    return _wait_for_active_store(page, store, timeout_sec=6.0)
+
+
+def select_rooftop(page, rooftop):
+    store = rooftop["store"]
+    name = rooftop["name"]
+    print(f"\n{'='*62}")
+    print(f"  ROOFTOP  {store} | {name}")
+    print(f"{'='*62}")
+
+    current = _try_switch_rooftop_once(page, store)
+    if _matches_store(current, store):
         print(f"  ✓ Active: {current}")
+        return True
+
+    # Self-heal once: session likely dropped to about:blank or expired between stores
+    print(f"  [Rooftop switch failed (current: {current!r}, url: {page.url!r}) — recovering session...]", flush=True)
+    login(page)
+    current = _try_switch_rooftop_once(page, store)
+    if _matches_store(current, store):
+        print(f"  ✓ Active: {current}")
+        return True
+
+    print(f"  ✗ Failed to switch to store {store} (current: {current!r})")
+    return False
 
 
 # ── FAST BACK-AND-FORTH NAVIGATION ────────────────────────────────────────────
 
-def dismiss_admin_warning_if_open(page):
+def _read_popup_state(page):
     """
-    If the 'ERAnet Administration menu' permission warning modal is open, click OK.
-    Specifically checks for 'This software is optional' or 'ERAnet Administration'.
+    Inspect all frames for any eraPower popup (vPopupMessage / vPopupAction / #messageText / jQuery UI dialog).
+    Returns (is_open, kind, message_text).
     """
+    has_popup_frame = False
+    msg_text = ""
+    has_ui_dialog = False
+
     for c in [page] + list(page.frames):
         try:
-            closed = c.evaluate("""() => {
-                const txt = document.body ? document.body.innerText : '';
-                if (txt.includes('This software is optional') || txt.includes('ERAnet Administration')) {
-                    const btns = Array.from(document.querySelectorAll(
-                        "button, input[type='button'], input[type='submit'], div, span, a"
-                    ));
-                    for (const b of btns) {
-                        const t = (b.textContent || b.value || '').trim().toLowerCase();
-                        if (t === 'ok' || t === 'okay') {
-                            b.click();
-                            return true;
-                        }
+            url = (c.url or "").lower()
+            if "vpopupmessage" in url or "vpopupaction" in url:
+                has_popup_frame = True
+            res = c.evaluate("""() => {
+                const msgEl = document.getElementById('messageText');
+                const msg = msgEl ? (msgEl.innerText || msgEl.textContent || '').replace(/\\u00a0/g, ' ').trim() : '';
+
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+
+                const dialogs = Array.from(document.querySelectorAll(
+                    ".ui-dialog, [role='dialog'], .modal, div[id*='Dialog'], div[id*='Modal']"
+                )).filter(isVisible);
+
+                let dlgText = '';
+                if (dialogs.length > 0) {
+                    dlgText = dialogs.map(d => (d.innerText || d.textContent || '').trim()).join(' | ');
+                }
+
+                const bodyText = (document.body ? (document.body.innerText || '') : '').replace(/\\u00a0/g, ' ');
+                const lowBody = bodyText.toLowerCase();
+                const isAdmin = lowBody.includes('this software is optional') || lowBody.includes('eranet administration');
+
+                return { msg, dlgText, hasDlg: dialogs.length > 0, isAdmin };
+            }""")
+            if res:
+                if res.get("msg"):
+                    msg_text = res["msg"]
+                    has_popup_frame = True
+                if res.get("hasDlg"):
+                    has_ui_dialog = True
+                    if not msg_text and res.get("dlgText"):
+                        msg_text = res["dlgText"]
+                if res.get("isAdmin"):
+                    has_ui_dialog = True
+                    if not msg_text:
+                        msg_text = "ERAnet Administration"
+        except Exception:
+            pass
+
+    if not has_popup_frame and not has_ui_dialog:
+        return False, None, ""
+
+    low = msg_text.lower()
+    if any(k in low for k in ("no stock", "no records", "search criteria", "no matching", "not found")):
+        kind = "no_stock"
+    elif "this software is optional" in low or "eranet administration" in low:
+        kind = "admin_warning"
+    else:
+        kind = "popup_modal"
+
+    return True, kind, msg_text
+
+
+def _click_popup_ok_across_frames(page):
+    """
+    Click OK / Close / Cancel on any open eraPower popup across all frames
+    (handles vPopupAction.htm sibling iframe as well as same-frame dialogs).
+    """
+    # 1. Prefer vPopupAction frames first (eraPower's standard popup action bar)
+    frames = [page] + list(page.frames)
+    ordered = sorted(
+        frames,
+        key=lambda f: 0 if "vpopupaction" in (getattr(f, "url", "") or "").lower() else 1,
+    )
+
+    for c in ordered:
+        # Try Playwright selectors for eraPower's action bar & standard buttons
+        for sel in [
+            "div[action='OK']",
+            "#But0[action='OK']",
+            "span#caption:text-is('OK')",
+            ".ActUpFocusCaption:text-is('OK')",
+            "div[action='Close']",
+            "div[action='Cancel']",
+            "button:has-text('OK')",
+            "input[value='OK']",
+            ".ui-dialog-titlebar-close",
+        ]:
+            try:
+                loc = c.locator(sel)
+                if loc.count() > 0 and loc.first.is_visible():
+                    try:
+                        loc.first.click(force=True, timeout=1000)
+                    except Exception:
+                        loc.first.evaluate("el => el.click()")
+                    return True
+            except Exception:
+                pass
+
+    # 2. JS fallback across all frames (specifically checking innermost visible OK/Close element)
+    for c in ordered:
+        try:
+            clicked = c.evaluate("""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+
+                const actionOk = document.querySelector("div[action='OK'], div[action='Close'], div[action='Cancel']");
+                if (isVisible(actionOk)) {
+                    actionOk.click();
+                    return true;
+                }
+
+                const candidates = Array.from(document.querySelectorAll(
+                    "button, input[type='button'], input[type='submit'], a, div, span"
+                )).filter(isVisible);
+
+                for (const label of ['ok', 'okay', 'close', 'yes']) {
+                    const match = candidates.find(el => {
+                        const txt = (el.value || el.innerText || el.textContent || '').replace(/\\u00a0/g, ' ').trim().toLowerCase();
+                        if (txt !== label) return false;
+                        return !Array.from(el.children).some(ch => {
+                            const ct = (ch.value || ch.innerText || ch.textContent || '').replace(/\\u00a0/g, ' ').trim().toLowerCase();
+                            return ct === label && isVisible(ch);
+                        });
+                    });
+                    if (match) {
+                        match.click();
+                        return true;
                     }
-                    const close = document.querySelector(".ui-dialog-titlebar-close, .close");
-                    if (close) { close.click(); return true; }
                 }
                 return false;
             }""")
-            if closed:
-                time.sleep(0.3)
-                try:
-                    page.keyboard.press("Enter")
-                except Exception:
-                    pass
+            if clicked:
                 return True
         except Exception:
             pass
+
+    return False
+
+
+def dismiss_in_page_modal(page, retries=5):
+    """
+    Dynamically detect and dismiss ANY visible eraPower in-page modal across all frames
+    (including vPopupMessage.htm + sibling vPopupAction.htm, admin warnings, or future error popups).
+    Returns (kind, message) if a modal was seen/dismissed, else (None, "").
+    """
+    first_kind = None
+    first_msg = ""
+
+    for _ in range(retries):
+        is_open, kind, msg = _read_popup_state(page)
+        if not is_open:
+            break
+        if not first_kind:
+            first_kind = kind
+            first_msg = msg
+
+        clicked = _click_popup_ok_across_frames(page)
+        if not clicked:
+            try:
+                page.keyboard.press("Enter")
+            except Exception:
+                pass
+        time.sleep(0.3)
+
+    return first_kind, first_msg
+
+
+def dismiss_admin_warning_if_open(page):
+    """Backwards-compatible wrapper that dismisses any open eraPower in-page modal."""
+    kind, _ = dismiss_in_page_modal(page)
+    return bool(kind)
+
+
+def _is_in_inventory_inquiry(page):
+    """Return True if Inventory Inquiry (#selNewUsed) is currently open and visible."""
+    el, _ = find_in_frames(page, "#selNewUsed, select[name='selNewUsed']", timeout_sec=0.25, must_visible=True)
+    return bool(el)
+
+
+def _is_in_showroom_menu(page):
+    """Return True if Showroom submenu (StockInquiry tile) is currently open and visible."""
+    el, _ = find_in_frames(
+        page,
+        "span[xmlid='StockInquiry'], img[src*='StockInquirySearch']",
+        timeout_sec=0.25,
+        must_visible=True,
+    )
+    return bool(el)
+
+
+def _wait_until_gone(check_fn, timeout_sec=3.5):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if not check_fn():
+            return True
+        time.sleep(0.15)
+    return not check_fn()
+
+
+def ensure_session(page, rooftop=None):
+    """
+    Ensure eraPower is still logged in and not on about:blank.
+    If the session exited or dropped to about:blank, re-login and re-select rooftop.
+    """
+    url = (page.url or "").lower()
+    active_entity = get_active_entity(page)
+    in_inv = _is_in_inventory_inquiry(page)
+
+    if url.startswith("about:") or (not active_entity and not in_inv):
+        print("  [Session lost / about:blank — recovering session...]", flush=True)
+        login(page)
+        if rooftop:
+            select_rooftop(page, rooftop)
+        return True
     return False
 
 
@@ -358,7 +598,7 @@ def exit_once(page):
     Click Exit strictly (Inventory Inquiry -> Showroom, or Showroom -> Main Menu).
     Strictly avoids #But1 so the Administration tile is never clicked!
     """
-    dismiss_admin_warning_if_open(page)
+    dismiss_in_page_modal(page)
 
     # 1. Strict selector search across frames
     btn, _ = find_in_frames(
@@ -368,11 +608,17 @@ def exit_once(page):
     )
     if btn:
         try:
-            btn.click()
-            time.sleep(0.4)
+            btn.click(timeout=2000)
+            time.sleep(0.3)
             return True
         except Exception:
-            pass
+            dismiss_in_page_modal(page)
+            try:
+                btn.click(force=True, timeout=1500)
+                time.sleep(0.3)
+                return True
+            except Exception:
+                pass
 
     # 2. Strict JavaScript search across frames
     for c in [page] + list(page.frames):
@@ -389,53 +635,67 @@ def exit_once(page):
                 return false;
             }""")
             if ok:
-                time.sleep(0.4)
+                time.sleep(0.3)
                 return True
         except Exception:
             pass
 
-    time.sleep(0.3)
+    time.sleep(0.2)
     return False
 
 
 def exit_to_main(page):
     """
-    Two Exit clicks: Inventory Inquiry -> Showroom -> Main Menu.
-    Exits back to Main Menu after each make so every make starts fresh.
+    Safely exit Inventory Inquiry -> Showroom -> Main Menu without ever clicking
+    Exit on Main Menu (which would log out to about:blank).
     """
-    dismiss_admin_warning_if_open(page)
-    exit_once(page)
-    time.sleep(0.5)
-    dismiss_admin_warning_if_open(page)
-    exit_once(page)
-    time.sleep(0.5)
-    dismiss_admin_warning_if_open(page)
+    dismiss_in_page_modal(page)
+
+    # 1. Exit Inventory Inquiry -> Showroom (wait up to 6s for #selNewUsed to close)
+    if _is_in_inventory_inquiry(page):
+        exit_once(page)
+        if not _wait_until_gone(lambda: _is_in_inventory_inquiry(page), timeout_sec=6.0):
+            dismiss_in_page_modal(page)
+            if _is_in_inventory_inquiry(page):
+                exit_once(page)
+                _wait_until_gone(lambda: _is_in_inventory_inquiry(page), timeout_sec=6.0)
+        dismiss_in_page_modal(page)
+
+    # 2. Exit Showroom -> Main Menu (at most once, and only if Showroom submenu is open)
+    time.sleep(0.25)
+    if _is_in_showroom_menu(page):
+        exit_once(page)
+        _wait_until_gone(lambda: _is_in_showroom_menu(page), timeout_sec=5.0)
+        dismiss_in_page_modal(page)
 
 
-def go_to_inventory_fresh(page):
-    """
-    Main Menu -> Showroom -> Inventory Inquiry.
-    Enters fresh into Inventory Inquiry from Main Menu.
-    """
-    dismiss_admin_warning_if_open(page)
+def _enter_inventory_steps(page):
+    dismiss_in_page_modal(page)
 
-    # 1. Click Showroom
-    for sel in [
-        "span[xmlid='ShowrMenu']",
-        "img[src*='flaticonShowroom']",
-        "#item2",
-        "span.MenuItem:has-text('Showroom')",
-        "text=Showroom"
-    ]:
-        el, _ = find_in_frames(page, sel, timeout_sec=2.5)
-        if el:
-            try:
-                el.click()
-                break
-            except Exception:
-                pass
-    time.sleep(0.4)
-    dismiss_admin_warning_if_open(page)
+    # 1. Click Showroom (if not already in Showroom submenu)
+    if not _is_in_showroom_menu(page):
+        for sel in [
+            "span[xmlid='ShowrMenu']",
+            "img[src*='flaticonShowroom']",
+            "#item2",
+            "span.MenuItem:has-text('Showroom')",
+            "text=Showroom"
+        ]:
+            el, _ = find_in_frames(page, sel, timeout_sec=2.0, must_visible=True)
+            if el:
+                try:
+                    el.click(timeout=2000)
+                    break
+                except Exception:
+                    pass
+        # Wait for StockInquiry tile to appear
+        find_in_frames(
+            page,
+            "span[xmlid='StockInquiry'], img[src*='StockInquirySearch']",
+            timeout_sec=3.5,
+            must_visible=True,
+        )
+        dismiss_in_page_modal(page)
 
     # 2. Click Inventory Inquiry
     for sel in [
@@ -444,16 +704,38 @@ def go_to_inventory_fresh(page):
         "span.MenuItem:has-text('Inventory Inquiry')",
         "text=Inventory Inquiry"
     ]:
-        el, _ = find_in_frames(page, sel, timeout_sec=2.5)
+        el, _ = find_in_frames(page, sel, timeout_sec=2.0, must_visible=True)
         if el:
             try:
-                el.click()
+                el.click(timeout=2000)
                 break
             except Exception:
                 pass
-    time.sleep(0.4)
-    dismiss_admin_warning_if_open(page)
-    find_in_frames(page, "#selNewUsed, select[name='selNewUsed']", timeout_sec=5.0)
+    time.sleep(0.3)
+    dismiss_in_page_modal(page)
+    el, _ = find_in_frames(page, "#selNewUsed, select[name='selNewUsed']", timeout_sec=6.0, must_visible=True)
+    return bool(el)
+
+
+def go_to_inventory_fresh(page, rooftop=None):
+    """
+    Main Menu -> Showroom -> Inventory Inquiry.
+    Self-heals if the session dropped or landed on about:blank.
+    """
+    ensure_session(page, rooftop)
+
+    if _is_in_inventory_inquiry(page):
+        exit_to_main(page)
+
+    if _enter_inventory_steps(page):
+        return True
+
+    # Self-heal once via full reload + login + rooftop switch
+    print("  [Inventory screen did not open — recovering session...]", flush=True)
+    login(page)
+    if rooftop:
+        select_rooftop(page, rooftop)
+    return _enter_inventory_steps(page)
 
 # ── DROPDOWN SETTERS ──────────────────────────────────────────────────────────
 
@@ -573,11 +855,12 @@ def set_location_all(page):
 def click_find(page, table_name, dialog_tracker):
     """
     Click Find button (#But0).
-    - Instantly returns ("Row 0 of 0", 0) if an alert dialog appears.
+    - Instantly returns ("Row 0 of 0", 0) if a JS alert dialog OR an in-page 'No stock numbers found' modal appears.
     - Waits for MutationObserver or text change from text_before to confirm the server query finished.
     """
     dialog_tracker["occurred"] = False
     dialog_tracker["message"] = ""
+    dismiss_in_page_modal(page)
 
     # Snapshot the text before clicking Find so we don't prematurely exit on pre-existing placeholder text
     text_before = get_row_text(page, table_name)
@@ -615,18 +898,23 @@ def click_find(page, table_name, dialog_tracker):
             return "", 0
 
     # Poll loop for eraPower query to complete
-    deadline = time.time() + 6.0
+    deadline = time.time() + 12.0
     refreshed = False
     while time.time() < deadline:
-        time.sleep(0.08)
+        time.sleep(0.1)
 
-        # 1. Dialog triggered (0 records)
+        # 1a. Native JS dialog triggered (0 records)
         if dialog_tracker["occurred"]:
             msg = dialog_tracker["message"]
             print(f"[0 records (dialog: {msg!r})]", end=" ", flush=True)
             return "Row 0 of 0", 0
 
-
+        # 1b. Any eraPower in-page modal triggered (e.g. vPopupMessage "No stock numbers found..." or future error popups)
+        modal_kind, modal_msg = dismiss_in_page_modal(page)
+        if modal_kind in ("no_stock", "popup_modal"):
+            label = modal_msg or modal_kind
+            print(f"[0 records (popup: {label!r})]", end=" ", flush=True)
+            return "Row 0 of 0", 0
 
         # 2. MutationObserver triggered (table refreshed by eraPower)
         for c in [page] + list(page.frames):
@@ -648,16 +936,41 @@ def click_find(page, table_name, dialog_tracker):
     if dialog_tracker["occurred"]:
         return "Row 0 of 0", 0
 
+    modal_kind, modal_msg = dismiss_in_page_modal(page)
+    if modal_kind in ("no_stock", "popup_modal"):
+        label = modal_msg or modal_kind
+        print(f"[0 records (popup: {label!r})]", end=" ", flush=True)
+        return "Row 0 of 0", 0
+
     # If the table did not refresh with new results, 0 records exist
     if not refreshed:
         print("[0 records]", end=" ", flush=True)
         return "Row 0 of 0", 0
 
-    # Brief stabilization pause so eraPower renders rows and enables Export button
-    time.sleep(0.5)
+    # Wait for AJAX + brief stabilization so eraPower renders rows and enables Export button
+    wait_for_ajax(page, max_wait=2.0)
+    time.sleep(0.4)
+
+    modal_kind, modal_msg = dismiss_in_page_modal(page)
+    if modal_kind in ("no_stock", "popup_modal"):
+        label = modal_msg or modal_kind
+        print(f"[0 records (popup: {label!r})]", end=" ", flush=True)
+        return "Row 0 of 0", 0
 
     row_text = get_row_text(page, table_name)
     count = parse_count(row_text)
+    if count == -1:
+        for _ in range(8):
+            time.sleep(0.2)
+            modal_kind, modal_msg = dismiss_in_page_modal(page)
+            if modal_kind in ("no_stock", "popup_modal"):
+                label = modal_msg or modal_kind
+                print(f"[0 records (popup: {label!r})]", end=" ", flush=True)
+                return "Row 0 of 0", 0
+            row_text = get_row_text(page, table_name)
+            count = parse_count(row_text)
+            if count != -1:
+                break
     if count == -1:
         count = 0
 
@@ -699,24 +1012,43 @@ def download_csv(page, store, site, make_code, nu_code, total_records):
         print(f"✗ Export button not found ({filename})")
         return False
 
-    try:
-        with page.expect_download(timeout=20000) as dl_info:
+    for attempt in range(1, 3):
+        try:
+            dismiss_in_page_modal(page)
+            with page.expect_download(timeout=30000) as dl_info:
+                if attempt == 1:
+                    try:
+                        exp_btn.click(force=True)
+                    except Exception:
+                        exp_btn.evaluate("e => e.click()")
+                else:
+                    exp_btn.evaluate("e => e.click()")
+            dl = dl_info.value
+            dl.save_as(str(dest.resolve()))
             try:
-                exp_btn.click(force=True)
+                dl.delete()
             except Exception:
-                exp_btn.evaluate("e => e.click()")
-        dl_info.value.save_as(str(dest.resolve()))
-        print(f"→ Saved ({total_records} records) {filename}")
-        time.sleep(0.2)
-        return True
-    except Exception as e:
-        print(f"✗ Download failed: {e}")
-        return False
+                pass
+            print(f"→ Saved ({total_records} records) {filename}")
+            time.sleep(0.2)
+            return True
+        except Exception as e:
+            kind, msg = dismiss_in_page_modal(page)
+            if kind == "no_stock":
+                dest.write_text(CSV_EMPTY_HEADER, encoding="utf-8")
+                print(f"→ Saved (0 records; popup: {msg!r}) {filename}")
+                return True
+            if attempt == 1:
+                print(f"[download retry: {e}]", end=" ", flush=True)
+                time.sleep(1.0)
+            else:
+                print(f"✗ Download failed: {e}")
+                return False
 
 
 # ── CORE LOOP: HIGH-SPEED FRESH NAVIGATION PER MAKE ───────────────────────────
 
-def run_rooftop(page, rooftop, dialog_tracker):
+def run_rooftop(page, rooftop, dialog_tracker, skip_existing=False):
     """
     Process a rooftop by performing a high-speed FRESH navigation for every make:
       1. Switch rooftop.
@@ -727,13 +1059,15 @@ def run_rooftop(page, rooftop, dialog_tracker):
     store = rooftop["store"]
     site  = rooftop["name"]
 
-    select_rooftop(page, rooftop)
+    if not select_rooftop(page, rooftop):
+        print(f"  ✗ Skipping store {store} because rooftop switch failed")
+        return
 
     # First pass: Fast discovery of available makes for each condition (~3s total)
     make_map = {}
     for nu in NEW_USED:
         print(f"\n  Checking makes for {nu} …")
-        go_to_inventory_fresh(page)
+        go_to_inventory_fresh(page, rooftop)
         if not set_new_used(page, nu):
             print(f"  ✗ Could not set {nu}")
             make_map[nu] = []
@@ -756,8 +1090,8 @@ def run_rooftop(page, rooftop, dialog_tracker):
             make_code = make["code"]
             filename  = f"{store}_{site}_{make_code}_{nu}.csv"
 
-            # Skip if already downloaded
-            if (DOWNLOAD_DIR / filename).exists():
+            # Skip already-downloaded CSVs by default (pass --fresh or --force to overwrite)
+            if skip_existing and (DOWNLOAD_DIR / filename).exists():
                 print(f"  ✓ Already exists — skip: {filename}")
                 continue
 
@@ -765,13 +1099,17 @@ def run_rooftop(page, rooftop, dialog_tracker):
 
             try:
                 # 1. Fresh navigation into Inventory Inquiry (clears eraPower state)
-                go_to_inventory_fresh(page)
+                go_to_inventory_fresh(page, rooftop)
 
                 # 2. Set Condition (New / Used)
                 if not set_new_used(page, nu):
-                    print("✗ Condition not set")
+                    # One self-healing retry
                     exit_to_main(page)
-                    continue
+                    go_to_inventory_fresh(page, rooftop)
+                    if not set_new_used(page, nu):
+                        print("✗ Condition not set")
+                        exit_to_main(page)
+                        continue
 
                 # 3. Set Make
                 if not set_make(page, make_val, make_code):
@@ -805,15 +1143,39 @@ def run_rooftop(page, rooftop, dialog_tracker):
                     pass
 
 
+# ── DATABASE SYNC (UPSERT CSVs TO MONGODB) ────────────────────────────────────
+
+def sync_to_db():
+    """Run the NestJS CSV importer (`npm run seed`) to upsert all CSVs into MongoDB."""
+    repo_root = Path(__file__).resolve().parent
+    print("\n" + "=" * 62)
+    print("  Syncing downloaded CSVs to MongoDB (upsert)...")
+    print("=" * 62)
+    res = subprocess.run(
+        "npm run seed",
+        cwd=str(repo_root),
+        shell=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"MongoDB sync (`npm run seed`) failed with exit code {res.returncode}")
+    print("  MongoDB upsert sync complete ✓")
+
+
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
 def main():
+    args = set(sys.argv[1:])
+    headless = "--headless" in args
+    skip_existing = "--fresh" not in args and "--force" not in args
+    no_sync = "--no-sync" in args
+    pause_on_exit = "--pause" in args
+
     # Only run enabled rooftops from the config
     rooftops_to_run = ROOFTOPS
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            headless=False,
+            headless=headless,
             downloads_path=str(DOWNLOAD_DIR.resolve()),
             args=["--start-maximized"],
             slow_mo=0,  # Native speed execution
@@ -840,7 +1202,7 @@ def main():
 
         for rooftop in rooftops_to_run:
             try:
-                run_rooftop(page, rooftop, dialog_tracker)
+                run_rooftop(page, rooftop, dialog_tracker, skip_existing=skip_existing)
             except Exception as e:
                 print(f"\n  ✗ Error on {rooftop['store']}: {e}")
                 try:
@@ -852,8 +1214,12 @@ def main():
         print("\n" + "=" * 62)
         print(f"  All done! Files saved to: {DOWNLOAD_DIR.resolve()}")
         print("=" * 62)
-        input("\n  Press ENTER to close browser … ")
+        if pause_on_exit:
+            input("\n  Press ENTER to close browser … ")
         browser.close()
+
+    if not no_sync:
+        sync_to_db()
 
 
 if __name__ == "__main__":

@@ -3,12 +3,18 @@ import { AppModule } from '../app.module';
 import { CsvImporterService } from '../vehicles/services/csv-importer.service';
 
 async function bootstrap() {
+  const replace = process.argv.includes('--replace');
   console.log('🚀 Starting Booran Vehicles CSV Importer / Seeder...');
+  console.log(
+    replace
+      ? '🔄 Mode: REPLACE (remove stale vehicles not in current CSVs)'
+      : '📥 Mode: UPSERT',
+  );
   const app = await NestFactory.createApplicationContext(AppModule);
 
   try {
     const csvImporter = app.get(CsvImporterService);
-    const result = await csvImporter.syncAllCsvs();
+    const result = await csvImporter.syncAllCsvs(undefined, { replace });
 
     console.log('\n========================================');
     console.log('📋 BOORAN CSV SYNC & VERIFICATION REPORT');
@@ -46,6 +52,9 @@ async function bootstrap() {
     console.log(`  • CSV Files Processed          : ${result.files.length}`);
     console.log(`  • Total Vehicle Records Read   : ${result.totalProcessed}`);
     console.log(`  • Total Vehicles Upserted (DB) : ${result.totalUpserted}`);
+    if (replace) {
+      console.log(`  • Stale Vehicles Removed (DB)  : ${result.totalDeleted ?? 0}`);
+    }
     console.log(`  • Execution Duration           : ${(result.durationMs / 1000).toFixed(2)}s\n`);
 
     // 4. Distinct brand values parsed

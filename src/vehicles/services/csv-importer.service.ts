@@ -69,6 +69,7 @@ export interface SyncSummary {
   success: boolean;
   totalProcessed: number;
   totalUpserted: number;
+  totalDeleted?: number;
   storesCount: number;
   files: SyncFileResult[];
   durationMs: number;
@@ -307,8 +308,12 @@ export class CsvImporterService {
   /**
    * Sync all CSV files in the CSV directory into MongoDB with pre-sync cross-check verification
    */
-  public async syncAllCsvs(csvDirectoryPath?: string): Promise<SyncSummary> {
+  public async syncAllCsvs(
+    csvDirectoryPath?: string,
+    options?: { replace?: boolean },
+  ): Promise<SyncSummary> {
     const startTime = Date.now();
+    const replace = Boolean(options?.replace);
     const defaultDir = fs.existsSync(
       path.resolve(process.cwd(), 'erapower_downloads'),
     )
@@ -388,8 +393,10 @@ export class CsvImporterService {
 
     const fileResults: SyncFileResult[] = [];
     const distinctBrandsSet = new Set<string>();
+    const activeStocksByStore = new Map<string, Set<string>>();
     let totalProcessed = 0;
     let totalUpserted = 0;
+    let totalDeleted = 0;
 
     for (const { file, resolved } of validFilesToProcess) {
       const filePath = path.join(csvDir, file);
@@ -414,9 +421,15 @@ export class CsvImporterService {
 
         // Deduplicate in-memory by stockNumber within the file
         const uniqueMap = new Map<string, Partial<Vehicle>>();
+        let storeStocks = activeStocksByStore.get(meta.store.storeId);
+        if (!storeStocks) {
+          storeStocks = new Set<string>();
+          activeStocksByStore.set(meta.store.storeId, storeStocks);
+        }
         for (const record of records) {
           if (record.stockNumber) {
             uniqueMap.set(record.stockNumber, record);
+            storeStocks.add(record.stockNumber);
           }
         }
         const uniqueRecords = Array.from(uniqueMap.values());
@@ -463,12 +476,38 @@ export class CsvImporterService {
       }
     }
 
+    if (replace) {
+      if (totalProcessed === 0) {
+        throw new Error(
+          'Refusing to replace inventory: 0 vehicle records were parsed from CSVs',
+        );
+      }
+
+      for (const [storeId, stockSet] of activeStocksByStore.entries()) {
+        const res = await this.vehicleModel.deleteMany({
+          storeId,
+          stockNumber: { $nin: Array.from(stockSet) },
+        });
+        totalDeleted += res.deletedCount || 0;
+      }
+
+      const orphanRes = await this.vehicleModel.deleteMany({
+        storeId: { $nin: Array.from(activeStocksByStore.keys()) },
+      });
+      totalDeleted += orphanRes.deletedCount || 0;
+
+      this.logger.log(
+        `Replace mode: removed ${totalDeleted} stale vehicle(s) not present in current CSVs.`,
+      );
+    }
+
     const durationMs = Date.now() - startTime;
 
     return {
       success: true,
       totalProcessed,
       totalUpserted,
+      totalDeleted,
       storesCount: Object.keys(STORES_MAP).length,
       files: fileResults,
       durationMs,
